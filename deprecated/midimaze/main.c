@@ -1,19 +1,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <poll.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 #define BUF_SIZE 1024
+#define SUMMARY_INTERVAL_MS 5000
+#define CLIENT_TIMEOUT_MS 10000
+#define POLL_INTERVAL_MS 100
 
 struct Client
 {
     uint16_t client_num;
     struct sockaddr_in client_addr;
     uint16_t last_packet_seq;
+    uint64_t last_seen_ms;
+    bool active;
 };
 
 struct Client* find_client_by_address(struct Client clients[], int num_clients, const struct sockaddr_in* addr)
@@ -31,6 +42,52 @@ struct Client* find_client_by_address(struct Client clients[], int num_clients, 
     return NULL;
 }
 
+static uint64_t get_time_ms(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u;
+}
+
+static void expire_clients(struct Client clients[], int num_clients, uint64_t now_ms, uint64_t timeout_ms)
+{
+    for (int i = 0; i < num_clients; i++)
+    {
+        if (clients[i].active && now_ms - clients[i].last_seen_ms > timeout_ms)
+            clients[i].active = false;
+    }
+}
+
+static int count_active_clients(const struct Client clients[], int num_clients)
+{
+    int active = 0;
+    for (int i = 0; i < num_clients; i++)
+    {
+        if (clients[i].active)
+            active++;
+    }
+    return active;
+}
+
+static int find_next_active_client(const struct Client clients[], int num_clients, int start_index)
+{
+    if (num_clients <= 1)
+        return -1;
+
+    for (int offset = 1; offset < num_clients; offset++)
+    {
+        int idx = (start_index + offset) % num_clients;
+        if (clients[idx].active)
+            return idx;
+    }
+    return -1;
+}
+
 void util_dump_bytes(const uint8_t *buff, uint32_t buff_size)
 {
     int bytes_per_line = 16;
@@ -43,20 +100,48 @@ void util_dump_bytes(const uint8_t *buff, uint32_t buff_size)
 
 int main(int argc, char *argv[])
 {
-    if (argc != 3)
+    int port = 0;
+    int numclients = 0;
+    bool verbose = false;
+
+    for (int i = 1; i < argc; i++)
     {
-        fprintf(stderr, "Usage: %s <port> <number of clients>\n", argv[0]);
-        return 1;
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0)
+        {
+            verbose = true;
+        }
+        else if (port == 0)
+        {
+            port = atoi(argv[i]);
+        }
+        else if (numclients == 0)
+        {
+            numclients = atoi(argv[i]);
+        }
+        else
+        {
+            fprintf(stderr, "Usage: %s <port> <number of clients> [-v|--verbose]\n", argv[0]);
+            return 1;
+        }
     }
 
-    int port = atoi(argv[1]);
-    int numclients = atoi(argv[2]);
+    if (port == 0 || numclients == 0)
+    {
+        fprintf(stderr, "Usage: %s <port> <number of clients> [-v|--verbose]\n", argv[0]);
+        return 1;
+    }
 
     int sockfd;
     if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
     {
         perror("socket creation failed");
         return 1;
+    }
+
+    {
+        int rcvbuf = 1024 * 1024;
+        if (setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0)
+            perror("warning: failed to set SO_RCVBUF");
     }
 
     struct sockaddr_in servaddr;
@@ -79,7 +164,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    int i, nclients = 0;
+    int nclients = 0;
     while (nclients < numclients)
     {
         char buf[BUF_SIZE];
@@ -102,6 +187,8 @@ int main(int argc, char *argv[])
             clients[nclients].client_num = nclients;
             clients[nclients].client_addr = cliaddr;
             clients[nclients].last_packet_seq = 0;
+            clients[nclients].last_seen_ms = get_time_ms();
+            clients[nclients].active = true;
             nclients++;
         }
         else
@@ -113,6 +200,15 @@ int main(int argc, char *argv[])
     printf("All clients registered.\n");
 
     // Loop to forward messages
+    uint64_t total_received = 0;
+    uint64_t total_forwarded = 0;
+    uint64_t reorder_or_dup = 0;
+    uint64_t last_summary_ms = get_time_ms();
+
+    struct pollfd pfd;
+    pfd.fd = sockfd;
+    pfd.events = POLLIN;
+
     while (1)
     {
         char buf[BUF_SIZE];
@@ -121,12 +217,34 @@ int main(int argc, char *argv[])
         struct sockaddr_in cliaddr;
         socklen_t clilen = sizeof(cliaddr);
 
-        int recvfrom_ret = recvfrom(sockfd, buf, BUF_SIZE, 0, (struct sockaddr*)&cliaddr, &clilen);
+        int poll_ret = poll(&pfd, 1, POLL_INTERVAL_MS);
+        uint64_t now_ms = get_time_ms();
+        if (poll_ret < 0)
+        {
+            perror("poll failed");
+            continue;
+        }
+        else if (poll_ret == 0)
+        {
+            expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+            if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
+            {
+                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorder_or_dup=%" PRIu64 "\n",
+                    count_active_clients(clients, numclients), total_received, total_forwarded, reorder_or_dup);
+                last_summary_ms = now_ms;
+            }
+            continue;
+        }
+        if ((pfd.revents & POLLIN) == 0)
+            continue;
+
+        ssize_t recvfrom_ret = recvfrom(sockfd, buf, BUF_SIZE, 0, (struct sockaddr*)&cliaddr, &clilen);
         if (recvfrom_ret < 0)
         {
             perror("recvfrom failed");
             continue;
         }
+        total_received++;
 
         struct Client* c = find_client_by_address(clients, numclients, &cliaddr); // Get the active client
         if (c == NULL)
@@ -135,52 +253,60 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        uint16_t seq_num = *(uint16_t*)buf;  // Get the sequence number from the packet
+        // Track liveness per client to allow splicing around inactive peers.
+        c->last_seen_ms = now_ms;
+        c->active = true;
 
-        // Check if the packet is in sequence
+        if (recvfrom_ret < 2)
+            continue;
+
+        uint16_t seq_num = ((uint8_t)buf[0] << 8) | (uint8_t)buf[1];  // Network byte order.
+
+        // We still track reorder/duplicate stats, but never drop old packets.
         if (seq_num <= c->last_packet_seq)
+            reorder_or_dup++;
+        c->last_packet_seq = seq_num;
+
+        expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+
+        // Forward to the next active client, splicing around inactive peers.
+        int next_idx = find_next_active_client(clients, numclients, c->client_num);
+        if (next_idx < 0)
+            continue;
+
+        const char *payload = buf + sizeof(uint16_t);
+        size_t payload_len = (size_t)recvfrom_ret - sizeof(uint16_t);
+
+        if (verbose)
         {
-            printf("Ignoring packet %u from client %d, last was %d\n", seq_num, c->client_num, c->last_packet_seq);
+            printf("Packet #%u from address %s:%d to %s:%d\n", seq_num, inet_ntoa(cliaddr.sin_addr), ntohs(cliaddr.sin_port),
+                inet_ntoa(clients[next_idx].client_addr.sin_addr), ntohs(clients[next_idx].client_addr.sin_port));
+        }
+
+        ssize_t sendto_ret = sendto(sockfd, payload, payload_len, 0,
+            (struct sockaddr*)&(clients[next_idx].client_addr), clilen);
+
+        if (sendto_ret < 0)
+        {
+            perror("sendto failed");
             continue;
         }
-        else
+        total_forwarded++;
+
+        if (verbose)
         {
-            // Update client's last sent packet sequence number
-            clients[c->client_num].last_packet_seq = seq_num;
+            printf("PKT: ");
+            util_dump_bytes((const uint8_t *)payload, (uint32_t)payload_len);
+            printf("\n");
+        }
 
-            // Remove sequence number from the packet
-            memmove(buf, buf+sizeof(uint16_t), BUF_SIZE-sizeof(uint16_t));
-
-            // Forward the message
-            int sendto_ret;
-            if (c->client_num+1 >= numclients)
-            {
-                // Back to the first client in the ring
-                printf("Packet #%u from address %s:%d to %s:%d\n", seq_num, inet_ntoa(cliaddr.sin_addr), ntohs(cliaddr.sin_port),
-                    inet_ntoa(clients[0].client_addr.sin_addr), ntohs(clients[0].client_addr.sin_port));
-                sendto_ret = sendto(sockfd, buf, recvfrom_ret - sizeof(uint16_t), 0, (struct sockaddr*)&(clients[0].client_addr), clilen);
-            }
-            else
-            {
-                // Next client in the ring
-                printf("Packet #%u from address %s:%d to %s:%d\n", seq_num, inet_ntoa(cliaddr.sin_addr), ntohs(cliaddr.sin_port),
-                    inet_ntoa(clients[c->client_num+1].client_addr.sin_addr), ntohs(clients[c->client_num+1].client_addr.sin_port));
-                sendto_ret = sendto(sockfd, buf, recvfrom_ret - sizeof(uint16_t), 0, (struct sockaddr*)&(clients[c->client_num+1].client_addr), clilen);
-            }
-
-            if (sendto_ret < 0) {
-                perror("sendto failed");
-                continue;
-            }
-            else
-            {
-                printf("PKT: ");
-                util_dump_bytes(buf, recvfrom_ret - sizeof(uint16_t));
-                printf("\n");
-            }
+        if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
+        {
+            printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorder_or_dup=%" PRIu64 "\n",
+                count_active_clients(clients, numclients), total_received, total_forwarded, reorder_or_dup);
+            last_summary_ms = now_ms;
         }
     }
 
     return 0;
 }
-

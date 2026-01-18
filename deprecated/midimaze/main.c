@@ -202,7 +202,8 @@ int main(int argc, char *argv[])
     // Loop to forward messages
     uint64_t total_received = 0;
     uint64_t total_forwarded = 0;
-    uint64_t reorder_or_dup = 0;
+    uint64_t reorder_count = 0;
+    uint64_t duplicate_count = 0;
     uint64_t last_summary_ms = get_time_ms();
 
     struct pollfd pfd;
@@ -229,8 +230,8 @@ int main(int argc, char *argv[])
             expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
             if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
             {
-                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorder_or_dup=%" PRIu64 "\n",
-                    count_active_clients(clients, numclients), total_received, total_forwarded, reorder_or_dup);
+                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
+                    count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
                 last_summary_ms = now_ms;
             }
             continue;
@@ -263,9 +264,12 @@ int main(int argc, char *argv[])
         uint16_t seq_num = ((uint8_t)buf[0] << 8) | (uint8_t)buf[1];  // Network byte order.
 
         // We still track reorder/duplicate stats, but never drop old packets.
-        if (seq_num <= c->last_packet_seq)
-            reorder_or_dup++;
-        c->last_packet_seq = seq_num;
+        if (seq_num == c->last_packet_seq)
+            duplicate_count++;
+        else if (seq_num < c->last_packet_seq)
+            reorder_count++;
+        else
+            c->last_packet_seq = seq_num;
 
         expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
 
@@ -302,8 +306,8 @@ int main(int argc, char *argv[])
 
         if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
         {
-            printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorder_or_dup=%" PRIu64 "\n",
-                count_active_clients(clients, numclients), total_received, total_forwarded, reorder_or_dup);
+            printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
+                count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
             last_summary_ms = now_ms;
         }
     }

@@ -14,7 +14,7 @@
 #include <arpa/inet.h>
 
 #define BUF_SIZE 1024
-#define SUMMARY_INTERVAL_MS 5000
+#define SUMMARY_INTERVAL_MS 15000
 #define CLIENT_TIMEOUT_MS 10000
 #define POLL_INTERVAL_MS 100
 
@@ -64,6 +64,14 @@ static uint64_t get_time_ms(void)
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u;
+}
+
+static void format_wall_time(char *buf, size_t len)
+{
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm_now);
 }
 
 static void expire_clients(struct Client clients[], int num_clients, uint64_t now_ms, uint64_t timeout_ms)
@@ -270,7 +278,9 @@ int main(int argc, char *argv[])
             }
         }
 
-        printf("All clients registered.\n");
+        char ts[32];
+        format_wall_time(ts, sizeof(ts));
+        printf("%s All clients registered.\n", ts);
 
         // Loop to forward messages
         uint64_t total_received = 0;
@@ -278,6 +288,8 @@ int main(int argc, char *argv[])
         uint64_t reorder_count = 0;
         uint64_t duplicate_count = 0;
         uint64_t last_summary_ms = get_time_ms();
+        uint64_t last_data_ms = last_summary_ms;
+        bool data_stopped_reported = false;
 
         int listen_fd = sockfd;
         while (1)
@@ -314,6 +326,13 @@ int main(int argc, char *argv[])
             }
             else if (poll_ret == 0)
             {
+                if (!data_stopped_reported && now_ms - last_data_ms >= 30000)
+                {
+                    char ts[32];
+                    format_wall_time(ts, sizeof(ts));
+                    printf("%s data stream stopped.\n", ts);
+                    data_stopped_reported = true;
+                }
                 expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
@@ -401,6 +420,9 @@ int main(int argc, char *argv[])
 
                 if (recv_ret >= 8 && strncmp(buf, "REGISTER", 8) == 0)
                     continue;
+
+                last_data_ms = now_ms;
+                data_stopped_reported = false;
 
                 uint16_t seq_num = 0;
                 const char *payload = buf;
@@ -546,7 +568,9 @@ int main(int argc, char *argv[])
             }
         }
 
-        printf("All clients registered.\n");
+        char ts[32];
+        format_wall_time(ts, sizeof(ts));
+        printf("%s All clients registered.\n", ts);
 
         // Loop to forward messages
         uint64_t total_received = 0;
@@ -554,6 +578,8 @@ int main(int argc, char *argv[])
         uint64_t reorder_count = 0;
         uint64_t duplicate_count = 0;
         uint64_t last_summary_ms = get_time_ms();
+        uint64_t last_data_ms = last_summary_ms;
+        bool data_stopped_reported = false;
 
         struct pollfd pfd;
         pfd.fd = sockfd;
@@ -577,6 +603,13 @@ int main(int argc, char *argv[])
             }
             else if (poll_ret == 0)
             {
+                if (!data_stopped_reported && now_ms - last_data_ms >= 30000)
+                {
+                    char ts[32];
+                    format_wall_time(ts, sizeof(ts));
+                    printf("%s data stream stopped.\n", ts);
+                    data_stopped_reported = true;
+                }
                 expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
@@ -610,6 +643,9 @@ int main(int argc, char *argv[])
 
             if (recvfrom_ret >= 8 && strncmp(buf, "REGISTER", 8) == 0)
                 continue;
+
+            last_data_ms = now_ms;
+            data_stopped_reported = false;
 
             uint16_t seq_num = 0;
             const char *payload = buf;

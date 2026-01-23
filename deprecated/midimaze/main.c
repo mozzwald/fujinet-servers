@@ -135,6 +135,8 @@ int main(int argc, char *argv[])
     bool verbose = false;
     bool use_tcp = true;
     bool use_seq = false;
+    bool use_timeout = false;
+    uint64_t timeout_ms = CLIENT_TIMEOUT_MS;
 
     for (int i = 1; i < argc; i++)
     {
@@ -158,6 +160,24 @@ int main(int argc, char *argv[])
         {
             use_seq = true;
         }
+        else if (strcmp(argv[i], "--timeout") == 0)
+        {
+            use_timeout = true;
+        }
+        else if (strcmp(argv[i], "--no-timeout") == 0)
+        {
+            use_timeout = false;
+        }
+        else if (strcmp(argv[i], "--timeout-ms") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Missing value for --timeout-ms\n");
+                return 1;
+            }
+            timeout_ms = (uint64_t)strtoull(argv[++i], NULL, 10);
+            use_timeout = true;
+        }
         else if (port == 0)
         {
             port = atoi(argv[i]);
@@ -168,16 +188,16 @@ int main(int argc, char *argv[])
         }
         else
         {
-            fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [-v|--verbose]\n"
-                            "Defaults: --tcp --no-seq\n", argv[0]);
+            fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
+                            "Defaults: --tcp --no-seq --no-timeout\n", argv[0]);
             return 1;
         }
     }
 
     if (port == 0 || numclients == 0)
     {
-        fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [-v|--verbose]\n"
-                        "Defaults: --tcp --no-seq\n", argv[0]);
+        fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
+                        "Defaults: --tcp --no-seq --no-timeout\n", argv[0]);
         return 1;
     }
 
@@ -215,8 +235,8 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        printf("Ready for %s connections on port %d (%d client slots, sequencing %s).\n",
-            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off");
+        printf("Ready for %s connections on port %d (%d client slots, sequencing %s, timeout %s).\n",
+            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off", use_timeout ? "on" : "off");
 
         struct Client *clients = calloc(numclients, sizeof(struct Client));
         if (!clients)
@@ -333,7 +353,8 @@ int main(int argc, char *argv[])
                     printf("%s data stream stopped.\n", ts);
                     data_stopped_reported = true;
                 }
-                expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+                if (use_timeout)
+                    expire_clients(clients, numclients, now_ms, timeout_ms);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
                     printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
@@ -446,7 +467,8 @@ int main(int argc, char *argv[])
                     payload_len = (size_t)recv_ret - sizeof(uint16_t);
                 }
 
-                expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+                if (use_timeout)
+                    expire_clients(clients, numclients, now_ms, timeout_ms);
 
                 // Forward to the next active client, splicing around inactive peers.
                 int next_idx = find_next_active_client(clients, numclients, c->client_num);
@@ -520,8 +542,8 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        printf("Ready for %s packets on port %d (%d client slots, sequencing %s).\n",
-            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off");
+        printf("Ready for %s packets on port %d (%d client slots, sequencing %s, timeout %s).\n",
+            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off", use_timeout ? "on" : "off");
 
         struct Client *clients = calloc(numclients, sizeof(struct Client));
         if (!clients)
@@ -610,7 +632,8 @@ int main(int argc, char *argv[])
                     printf("%s data stream stopped.\n", ts);
                     data_stopped_reported = true;
                 }
-                expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+                if (use_timeout)
+                    expire_clients(clients, numclients, now_ms, timeout_ms);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
                     printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
@@ -669,7 +692,8 @@ int main(int argc, char *argv[])
                 payload_len = (size_t)recvfrom_ret - sizeof(uint16_t);
             }
 
-            expire_clients(clients, numclients, now_ms, CLIENT_TIMEOUT_MS);
+            if (use_timeout)
+                expire_clients(clients, numclients, now_ms, timeout_ms);
 
             // Forward to the next active client, splicing around inactive peers.
             int next_idx = find_next_active_client(clients, numclients, c->client_num);

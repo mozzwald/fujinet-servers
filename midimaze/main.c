@@ -120,10 +120,10 @@ static int find_inactive_slot(const struct Client clients[], int num_clients)
 
 void util_dump_bytes(const uint8_t *buff, uint32_t buff_size)
 {
-    int bytes_per_line = 16;
-    for (int j = 0; j < buff_size; j += bytes_per_line)
+    uint32_t bytes_per_line = 16;
+    for (uint32_t j = 0; j < buff_size; j += bytes_per_line)
     {
-        for (int k = 0; (k + j) < buff_size && k < bytes_per_line; k++)
+        for (uint32_t k = 0; (k + j) < buff_size && k < bytes_per_line; k++)
             printf("%02X ", buff[k + j]);
     }
 }

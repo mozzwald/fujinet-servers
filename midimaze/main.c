@@ -23,7 +23,6 @@ struct Client
     uint16_t client_num;
     struct sockaddr_in client_addr;
     int client_fd;
-    uint16_t last_packet_seq;
     uint64_t last_seen_ms;
     bool active;
 };
@@ -134,7 +133,6 @@ int main(int argc, char *argv[])
     int numclients = 0;
     bool verbose = false;
     bool use_tcp = true;
-    bool use_seq = false;
     bool use_timeout = false;
     uint64_t timeout_ms = CLIENT_TIMEOUT_MS;
 
@@ -151,14 +149,6 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "--udp") == 0)
         {
             use_tcp = false;
-        }
-        else if (strcmp(argv[i], "--no-seq") == 0)
-        {
-            use_seq = false;
-        }
-        else if (strcmp(argv[i], "--seq") == 0)
-        {
-            use_seq = true;
         }
         else if (strcmp(argv[i], "--timeout") == 0)
         {
@@ -188,16 +178,16 @@ int main(int argc, char *argv[])
         }
         else
         {
-            fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
-                            "Defaults: --tcp --no-seq --no-timeout\n", argv[0]);
+            fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
+                            "Defaults: --tcp --no-timeout\n", argv[0]);
             return 1;
         }
     }
 
     if (port == 0 || numclients == 0)
     {
-        fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--seq|--no-seq] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
-                        "Defaults: --tcp --no-seq --no-timeout\n", argv[0]);
+        fprintf(stderr, "Usage: %s <port> <number of clients> [--tcp|--udp] [--timeout|--no-timeout|--timeout-ms <ms>] [-v|--verbose]\n"
+                        "Defaults: --tcp --no-timeout\n", argv[0]);
         return 1;
     }
 
@@ -235,8 +225,8 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        printf("Ready for %s connections on port %d (%d client slots, sequencing %s, timeout %s).\n",
-            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off", use_timeout ? "on" : "off");
+        printf("Ready for %s connections on port %d (%d client slots, timeout %s).\n",
+            use_tcp ? "TCP" : "UDP", port, numclients, use_timeout ? "on" : "off");
 
         struct Client *clients = calloc(numclients, sizeof(struct Client));
         if (!clients)
@@ -286,7 +276,6 @@ int main(int argc, char *argv[])
                 clients[nclients].client_num = nclients;
                 clients[nclients].client_addr = cliaddr;
                 clients[nclients].client_fd = client_fd;
-                clients[nclients].last_packet_seq = 0;
                 clients[nclients].last_seen_ms = get_time_ms();
                 clients[nclients].active = true;
                 nclients++;
@@ -305,8 +294,6 @@ int main(int argc, char *argv[])
         // Loop to forward messages
         uint64_t total_received = 0;
         uint64_t total_forwarded = 0;
-        uint64_t reorder_count = 0;
-        uint64_t duplicate_count = 0;
         uint64_t last_summary_ms = get_time_ms();
         uint64_t last_data_ms = last_summary_ms;
         bool data_stopped_reported = false;
@@ -357,8 +344,8 @@ int main(int argc, char *argv[])
                     expire_clients(clients, numclients, now_ms, timeout_ms);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
-                    printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
-                        count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
+                    printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 "\n",
+                        count_active_clients(clients, numclients), total_received, total_forwarded);
                     last_summary_ms = now_ms;
                 }
                 continue;
@@ -404,7 +391,6 @@ int main(int argc, char *argv[])
                         printf("Client %d re-registered.\n", slot + 1);
                         clients[slot].client_addr = cliaddr;
                         clients[slot].client_fd = client_fd;
-                        clients[slot].last_packet_seq = 0;
                         clients[slot].last_seen_ms = now_ms;
                         clients[slot].active = true;
                     }
@@ -445,27 +431,8 @@ int main(int argc, char *argv[])
                 last_data_ms = now_ms;
                 data_stopped_reported = false;
 
-                uint16_t seq_num = 0;
                 const char *payload = buf;
                 size_t payload_len = (size_t)recv_ret;
-
-                if (use_seq)
-                {
-                    if (recv_ret < 2)
-                        continue;
-                    seq_num = ((uint8_t)buf[0] << 8) | (uint8_t)buf[1];  // Network byte order.
-
-                    // We still track reorder/duplicate stats, but never drop old packets.
-                    if (seq_num == c->last_packet_seq)
-                        duplicate_count++;
-                    else if (seq_num < c->last_packet_seq)
-                        reorder_count++;
-                    else
-                        c->last_packet_seq = seq_num;
-
-                    payload = buf + sizeof(uint16_t);
-                    payload_len = (size_t)recv_ret - sizeof(uint16_t);
-                }
 
                 if (use_timeout)
                     expire_clients(clients, numclients, now_ms, timeout_ms);
@@ -477,18 +444,9 @@ int main(int argc, char *argv[])
 
                 if (verbose)
                 {
-                    if (use_seq)
-                    {
-                        printf("Packet #%u from address %s:%d to %s:%d\n", seq_num, inet_ntoa(c->client_addr.sin_addr),
-                            ntohs(c->client_addr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
-                            ntohs(clients[next_idx].client_addr.sin_port));
-                    }
-                    else
-                    {
-                        printf("Packet from address %s:%d to %s:%d\n", inet_ntoa(c->client_addr.sin_addr),
-                            ntohs(c->client_addr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
-                            ntohs(clients[next_idx].client_addr.sin_port));
-                    }
+                    printf("Packet from address %s:%d to %s:%d\n", inet_ntoa(c->client_addr.sin_addr),
+                        ntohs(c->client_addr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
+                        ntohs(clients[next_idx].client_addr.sin_port));
                 }
 
                 ssize_t send_ret = send(clients[next_idx].client_fd, payload, payload_len, 0);
@@ -509,8 +467,8 @@ int main(int argc, char *argv[])
 
             if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
             {
-                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
-                    count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
+                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 "\n",
+                    count_active_clients(clients, numclients), total_received, total_forwarded);
                 last_summary_ms = now_ms;
             }
         }
@@ -542,8 +500,8 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        printf("Ready for %s packets on port %d (%d client slots, sequencing %s, timeout %s).\n",
-            use_tcp ? "TCP" : "UDP", port, numclients, use_seq ? "on" : "off", use_timeout ? "on" : "off");
+        printf("Ready for %s packets on port %d (%d client slots, timeout %s).\n",
+            use_tcp ? "TCP" : "UDP", port, numclients, use_timeout ? "on" : "off");
 
         struct Client *clients = calloc(numclients, sizeof(struct Client));
         if (!clients)
@@ -579,7 +537,6 @@ int main(int argc, char *argv[])
                 printf("Client %d registered.\n", nclients + 1);
                 clients[nclients].client_num = nclients;
                 clients[nclients].client_addr = cliaddr;
-                clients[nclients].last_packet_seq = 0;
                 clients[nclients].last_seen_ms = get_time_ms();
                 clients[nclients].active = true;
                 nclients++;
@@ -597,8 +554,6 @@ int main(int argc, char *argv[])
         // Loop to forward messages
         uint64_t total_received = 0;
         uint64_t total_forwarded = 0;
-        uint64_t reorder_count = 0;
-        uint64_t duplicate_count = 0;
         uint64_t last_summary_ms = get_time_ms();
         uint64_t last_data_ms = last_summary_ms;
         bool data_stopped_reported = false;
@@ -636,8 +591,8 @@ int main(int argc, char *argv[])
                     expire_clients(clients, numclients, now_ms, timeout_ms);
                 if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
                 {
-                    printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
-                        count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
+                    printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 "\n",
+                        count_active_clients(clients, numclients), total_received, total_forwarded);
                     last_summary_ms = now_ms;
                 }
                 continue;
@@ -670,27 +625,8 @@ int main(int argc, char *argv[])
             last_data_ms = now_ms;
             data_stopped_reported = false;
 
-            uint16_t seq_num = 0;
             const char *payload = buf;
             size_t payload_len = (size_t)recvfrom_ret;
-
-            if (use_seq)
-            {
-                if (recvfrom_ret < 2)
-                    continue;
-                seq_num = ((uint8_t)buf[0] << 8) | (uint8_t)buf[1];  // Network byte order.
-
-                // We still track reorder/duplicate stats, but never drop old packets.
-                if (seq_num == c->last_packet_seq)
-                    duplicate_count++;
-                else if (seq_num < c->last_packet_seq)
-                    reorder_count++;
-                else
-                    c->last_packet_seq = seq_num;
-
-                payload = buf + sizeof(uint16_t);
-                payload_len = (size_t)recvfrom_ret - sizeof(uint16_t);
-            }
 
             if (use_timeout)
                 expire_clients(clients, numclients, now_ms, timeout_ms);
@@ -702,18 +638,9 @@ int main(int argc, char *argv[])
 
             if (verbose)
             {
-                if (use_seq)
-                {
-                    printf("Packet #%u from address %s:%d to %s:%d\n", seq_num, inet_ntoa(cliaddr.sin_addr),
-                        ntohs(cliaddr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
-                        ntohs(clients[next_idx].client_addr.sin_port));
-                }
-                else
-                {
-                    printf("Packet from address %s:%d to %s:%d\n", inet_ntoa(cliaddr.sin_addr),
-                        ntohs(cliaddr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
-                        ntohs(clients[next_idx].client_addr.sin_port));
-                }
+                printf("Packet from address %s:%d to %s:%d\n", inet_ntoa(cliaddr.sin_addr),
+                    ntohs(cliaddr.sin_port), inet_ntoa(clients[next_idx].client_addr.sin_addr),
+                    ntohs(clients[next_idx].client_addr.sin_port));
             }
 
             socklen_t addrlen = sizeof(clients[next_idx].client_addr);
@@ -736,8 +663,8 @@ int main(int argc, char *argv[])
 
             if (now_ms - last_summary_ms >= SUMMARY_INTERVAL_MS)
             {
-                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 " reorders=%" PRIu64 " duplicates=%" PRIu64 "\n",
-                    count_active_clients(clients, numclients), total_received, total_forwarded, reorder_count, duplicate_count);
+                printf("Summary: active=%d received=%" PRIu64 " forwarded=%" PRIu64 "\n",
+                    count_active_clients(clients, numclients), total_received, total_forwarded);
                 last_summary_ms = now_ms;
             }
         }
